@@ -8,14 +8,23 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select, func
 
 try:
+    from argon2 import PasswordHasher
+except ImportError:
+    PasswordHasher = None
+
+try:
     from passlib.hash import bcrypt
 except Exception:
     bcrypt = None
+
+_password_hasher = PasswordHasher() if PasswordHasher else None
 
 from backend.models import User
 
 
 def hash_password(password: str) -> str:
+    if _password_hasher is not None:
+        return _password_hasher.hash(password)
     if bcrypt is not None:
         return bcrypt.hash(password)
     salt = secrets.token_hex(16)
@@ -28,6 +37,11 @@ def verify_password(password: str, stored: str) -> bool:
         _, salt, expected = stored.split("$", 2)
         actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 200_000).hex()
         return hmac.compare_digest(actual, expected)
+    if _password_hasher is not None:
+        try:
+            return _password_hasher.verify(stored, password)
+        except Exception:
+            return False
     if bcrypt is not None:
         try:
             return bcrypt.verify(password, stored)

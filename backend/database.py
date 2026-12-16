@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import delete, event, select, update, func
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from backend.models import Base, User, AppSettings, Candle1M, Signal, PaperTrade, SystemEvent
+from backend.models import Base, User, AppSettings, Candle1M, Signal, PaperTrade, SystemEvent, SettingKV
 
 
 class Database:
@@ -126,10 +126,19 @@ class Database:
                     "max_open_positions": row.max_open_positions,
                     "daily_loss_limit": row.daily_loss_limit,
                 }
-        return default
+        async with self.sessionmaker() as session:
+            row = await session.get(SettingKV, key)
+            return row.value if row else default
 
     async def set_setting(self, key: str, value: Any) -> None:
         if key != "runtime_config":
+            async with self.sessionmaker() as session:
+                row = await session.get(SettingKV, key)
+                if row:
+                    row.value = value
+                else:
+                    session.add(SettingKV(key=key, value=value))
+                await session.commit()
             return
         async with self.sessionmaker() as session:
             row = await session.scalar(select(AppSettings).limit(1))

@@ -50,6 +50,7 @@ class Runtime:
         self.config.update(saved or {})
         self.config["auto_paper"] = bool(self.config.get("auto_paper", False))
         self.open_trades = await self.db.open_paper_trades()
+        await self.market_data.set_selected_symbols(self.config["selected_symbols"])
         for symbol in self.config["selected_symbols"]:
             candles = await self.db.recent_candles(symbol, 500)
             if candles:
@@ -61,7 +62,10 @@ class Runtime:
                     "open": candles[-1]["open"], "high": candles[-1]["high"],
                     "low": candles[-1]["low"], "close": candles[-1]["close"], "tick_count": candles[-1]["tick_count"],
                 }
-        await self.market_data.set_selected_symbols(self.config["selected_symbols"])
+                self.market_data.histories[symbol].extend(
+                    {"epoch": int(datetime.fromisoformat(item["bucket_ts"]).replace(tzinfo=timezone.utc).timestamp()), "price": float(item["close"])}
+                    for item in candles
+                )
         self._candle_writer_task = asyncio.create_task(self._write_candles(), name="deriv-candle-writer")
         await self.market_data.start()
         self.run_status = "running"

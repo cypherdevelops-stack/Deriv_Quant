@@ -1,9 +1,9 @@
 @echo off
 cd /d "%~dp0"
-if not exist .venv (
-  py -m venv .venv
+if not exist .venv-standard (
+  py -m venv .venv-standard
 )
-call .venv\Scripts\activate.bat
+call .venv-standard\Scripts\activate.bat
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 if not exist .env copy .env.example .env

@@ -90,3 +90,9 @@ class SystemEvent(Base):
     level: Mapped[str] = mapped_column(String(16), default="INFO")
     category: Mapped[str] = mapped_column(String(32), index=True)
     message: Mapped[str] = mapped_column(String(1000))
+
+
+class SettingKV(Base):
+    __tablename__ = "setting_values"
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON)

@@ -9,12 +9,16 @@ from backend.config import settings
 from backend.database import Database
 from backend.models import SchemaMigration
 
-CURRENT_REVISION = "20261216_02"
+CURRENT_REVISION = "20261216_03"
 
 
 async def _ensure_columns(db: Database) -> None:
     columns = {
-        "users": {"must_change_password": "BOOLEAN NOT NULL DEFAULT FALSE"},
+        "users": {
+            "must_change_password": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "activation_token": "VARCHAR(64)",
+            "activation_token_expires_at": "TIMESTAMP WITH TIME ZONE",
+        },
         "deriv_accounts": {
             "country": "VARCHAR(64) NOT NULL DEFAULT ''",
             "landing_company_name": "VARCHAR(128) NOT NULL DEFAULT ''",
@@ -34,6 +38,9 @@ async def _ensure_columns(db: Database) -> None:
             for table, additions in columns.items():
                 for column, definition in additions.items():
                     await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+        await conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_users_activation_token ON users (activation_token)"
+        )
 
 
 async def upgrade() -> bool:

@@ -1,14 +1,13 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 import logging
+import asyncio
 import hashlib
 import hmac
 import secrets
 import time
-import smtplib
-from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
-import os
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -24,6 +23,7 @@ from backend.strategies import STRATEGY_INFO
 from backend.models import User, SystemEvent, DerivAccount
 from backend.auth import hash_password, verify_password, session_value, valid_session, get_current_user, require_admin, public_profile, reset_token_hash
 from backend.deriv_accounts import handshake as deriv_handshake, encrypt_token, decrypt_token
+from backend.email_utils import EmailDeliveryError, send_email
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -84,7 +84,7 @@ def _valid_session(value: str | None) -> bool:
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
     path = request.url.path
-    public_paths = {"/api/health", "/api/auth/login", "/api/auth/signup", "/api/auth/logout", "/api/auth/forgot-password", "/api/auth/reset-password"}
+    public_paths = {"/api/health", "/api/auth/login", "/api/auth/signup", "/api/auth/logout", "/api/auth/forgot-password", "/api/auth/reset-password", "/api/auth/activate"}
     if path.startswith("/api/") and path not in public_paths:
         cookie = request.cookies.get("dq_session")
         username = valid_session(cookie, settings.session_secret or "local-development-session-secret-change-this")
@@ -194,10 +194,19 @@ async def index(request: Request):
 async def auth_pages(request: Request):
     cookie = request.cookies.get("dq_session")
     username = valid_session(cookie, settings.session_secret or "local-development-session-secret-change-this")
-    if username:
-        return RedirectResponse("/dashboard", status_code=302)
     name = request.url.path.strip("/")
+    if username and name != "forgot-password":
+        return RedirectResponse("/dashboard", status_code=302)
     return (FRONTEND_DIR / f"{name}.html").read_text(encoding="utf-8")
+
+
+def _email_action_url(request: Request, path: str, token: str) -> str:
+    base_url = settings.public_base_url
+    if not base_url:
+        if settings.app_host not in ("127.0.0.1", "localhost", "::1"):
+            raise EmailDeliveryError("Set PUBLIC_BASE_URL before sending account emails from a remote deployment.")
+        base_url = str(request.base_url).rstrip("/")
+    return f"{base_url}{path}?{urlencode({'token': token})}"
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -224,19 +233,43 @@ async def app_pages(request: Request):
 
 
 @app.post("/api/auth/signup")
-async def signup(payload: SignupRequest):
+async def signup(payload: SignupRequest, request: Request):
     db = app.state.db
+    token = secrets.token_urlsafe(32)
+    user_id = None
     async with db.sessionmaker() as session:
         existing = await session.scalar(select(User).where((User.username == payload.username) | (User.email == payload.email.lower())))
         if existing:
             raise HTTPException(status_code=409, detail="Username or email already in use")
         count = await session.scalar(select(func.count()).select_from(User))
-        user = User(username=payload.username, email=payload.email.lower(), password_hash=hash_password(payload.password), role="admin" if count == 0 else "user", is_active=True)
+        user = User(
+            username=payload.username,
+            email=payload.email.lower(),
+            password_hash=hash_password(payload.password),
+            role="admin" if count == 0 else "user",
+            is_active=False,
+            activation_token=reset_token_hash(token),
+            activation_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
         session.add(user); await session.commit(); await session.refresh(user)
-    expiry = int(time.time()) + 12 * 60 * 60
-    response = JSONResponse(public_profile(user))
-    response.set_cookie("dq_session", _session_value(user.username, expiry), httponly=True, secure=settings.cookie_secure, samesite="lax", max_age=12 * 60 * 60, path="/")
-    return response
+        user_id = user.id
+    try:
+        activation_url = _email_action_url(request, "/api/auth/activate", token)
+        await asyncio.to_thread(
+            send_email,
+            user.email,
+            "Activate your Deriv Quant account",
+            f"Hello {user.username},\n\nActivate your account using this link (valid for 24 hours):\n{activation_url}\n\nIf you did not create this account, you can ignore this email.",
+        )
+    except EmailDeliveryError as exc:
+        logger.warning("Account activation email delivery failed: %s", exc)
+        async with db.sessionmaker() as session:
+            pending_user = await session.get(User, user_id)
+            if pending_user and not pending_user.is_active:
+                await session.delete(pending_user)
+                await session.commit()
+        raise HTTPException(status_code=503, detail="We could not send the activation email. Please try again later.") from exc
+    return {"ok": True, "message": "Check your email for an account activation link."}
 
 
 @app.post("/api/auth/login")
@@ -274,32 +307,51 @@ async def auth_me(user: User = Depends(get_current_user)):
 
 
 @app.post("/api/auth/forgot-password")
-async def forgot_password(payload: ForgotRequest):
+async def forgot_password(payload: ForgotRequest, request: Request):
     db = app.state.db
+    email_delivery = None
     async with db.sessionmaker() as session:
         user = await session.scalar(select(User).where(User.email == payload.email.lower()))
-        if user:
+        if user and user.is_active:
             token = secrets.token_urlsafe(32)
             user.reset_token = reset_token_hash(token)
             user.reset_token_expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
             await session.commit()
-            smtp_host = os.getenv("SMTP_HOST", "")
-            if smtp_host:
-                try:
-                    msg = EmailMessage(); msg["Subject"] = "Deriv Quant password reset"; msg["To"] = user.email; msg.set_content(f"Use this reset token: {token}")
-                    with smtplib.SMTP(smtp_host, int(os.getenv("SMTP_PORT", "587"))) as server:
-                        if os.getenv("SMTP_USE_TLS", "true").lower() in ("1", "true", "yes"):
-                            server.starttls()
-                        smtp_user = os.getenv("SMTP_USER", "")
-                        if smtp_user:
-                            server.login(smtp_user, os.getenv("SMTP_PASSWORD", ""))
-                        msg["From"] = os.getenv("SMTP_FROM", smtp_user or "no-reply@deriv-quant.local")
-                        server.send_message(msg)
-                except Exception as exc:
-                    logger.warning("Password reset email failed: %s", exc)
-            else:
-                logger.warning("PASSWORD RESET TOKEN for %s: %s", user.email, token)
+            email_delivery = (user.email, token)
+    if email_delivery:
+        try:
+            recipient, token = email_delivery
+            reset_url = _email_action_url(request, "/forgot-password", token)
+            await asyncio.to_thread(
+                send_email,
+                recipient,
+                "Deriv Quant password reset",
+                f"A password reset was requested for your Deriv Quant account.\n\nReset your password using this link (valid for 15 minutes):\n{reset_url}\n\nIf you did not request this, you can ignore this email.",
+            )
+        except EmailDeliveryError as exc:
+            logger.warning("Password reset email delivery failed: %s", exc)
     return {"ok": True, "message": "If an account exists, password reset instructions have been sent."}
+
+
+@app.get("/api/auth/activate")
+async def activate_account(token: str):
+    if not token:
+        raise HTTPException(status_code=400, detail="Invalid or expired activation link")
+    db = app.state.db
+    async with db.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.activation_token == reset_token_hash(token)))
+        if not user or not user.activation_token_expires_at:
+            raise HTTPException(status_code=400, detail="Invalid or expired activation link")
+        expires = user.activation_token_expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires < datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="Invalid or expired activation link")
+        user.is_active = True
+        user.activation_token = None
+        user.activation_token_expires_at = None
+        await session.commit()
+    return RedirectResponse("/login?activated=1", status_code=303)
 
 
 @app.post("/api/auth/reset-password")

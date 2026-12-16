@@ -67,6 +67,15 @@ class Settings:
     bootstrap_admin_username: str = os.getenv("BOOTSTRAP_ADMIN_USERNAME", os.getenv("ADMIN_USERNAME", "cypher"))
     bootstrap_admin_email: str = os.getenv("BOOTSTRAP_ADMIN_EMAIL", os.getenv("ADMIN_EMAIL", "cypherdevelops@gmail.com"))
     bootstrap_admin_password: str = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "12345")
+    email_backend: str = os.getenv("EMAIL_BACKEND", "smtp")
+    email_host: str = os.getenv("EMAIL_HOST", os.getenv("SMTP_HOST", ""))
+    email_port: int = _env_int("EMAIL_PORT", _env_int("SMTP_PORT", 587))
+    email_host_user: str = os.getenv("EMAIL_HOST_USER", os.getenv("SMTP_USER", ""))
+    email_host_password: str = os.getenv("EMAIL_HOST_PASSWORD", os.getenv("SMTP_PASSWORD", ""))
+    email_use_tls: bool = os.getenv("EMAIL_USE_TLS", os.getenv("SMTP_USE_TLS", "true")).lower() in ("1", "true", "yes")
+    email_use_ssl: bool = os.getenv("EMAIL_USE_SSL", "false").lower() in ("1", "true", "yes")
+    email_from: str = os.getenv("DEFAULT_FROM_EMAIL", os.getenv("SMTP_FROM", os.getenv("EMAIL_HOST_USER", "")))
+    public_base_url: str = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 
 
 settings = Settings()

@@ -206,8 +206,22 @@ The app reads environment variables and, when present, a simple `.env` file in t
 | `APP_PASSWORD` | empty | When set, API and WebSocket require login. Must be at least 14 characters for remote binding. |
 | `SESSION_SECRET` | empty | HMAC signing secret; required and at least 32 characters for remote binding. |
 | `COOKIE_SECURE` | `false` | Set to `true` behind HTTPS so the login cookie is Secure. |
+| `EMAIL_BACKEND` | `smtp` | Leave blank or use `smtp`; this project uses Python's built-in SMTP client, not Django. |
+| `EMAIL_HOST` / `SMTP_HOST` | empty | SMTP server hostname, for example `smtp.gmail.com`. |
+| `EMAIL_PORT` / `SMTP_PORT` | `587` | SMTP port. Port 587 uses STARTTLS by default. |
+| `EMAIL_HOST_USER` | empty | SMTP account username / sender address. |
+| `EMAIL_HOST_PASSWORD` | empty | SMTP password or provider app password. Keep this secret and do not commit it. |
+| `EMAIL_USE_TLS` | `true` | Use STARTTLS; set `false` only if your mail provider requires SSL on port 465 (`EMAIL_USE_SSL=true`). |
+| `DEFAULT_FROM_EMAIL` | `EMAIL_HOST_USER` | Optional sender address. |
+| `PUBLIC_BASE_URL` | request URL | Optional canonical HTTPS origin used to construct activation and reset links behind a proxy. |
 
 A starter `.env.example` is included. For local use, `APP_HOST=127.0.0.1` and an empty `APP_PASSWORD` keep the app local and without a login prompt. For cloud hosting, configure a strong password and secret through your host's secret manager rather than committing them to Git.
+
+### Email verification and password resets
+
+SMTP is implemented with Python's standard-library SMTP client; `EMAIL_BACKEND` is not a Django import path, so it may be left blank or set to `smtp`. New signups remain inactive until the emailed activation link is opened. Password-reset emails contain a 15-minute link. Links use the incoming request's host and scheme; set `PUBLIC_BASE_URL` to your public HTTPS origin if the app is behind a reverse proxy.
+
+For Gmail, use `smtp.gmail.com`, port `587`, and STARTTLS (`EMAIL_USE_TLS=true`). Put your full Gmail address in `EMAIL_HOST_USER`. Google normally requires two-step verification and an **App Password** for SMTP; create one in your Google Account's App Passwords page and put that value in `EMAIL_HOST_PASSWORD` (remove spaces if Google groups it visually). Your current blank password setting means Gmail delivery cannot succeed until that app password is supplied. Do not use your regular Gmail password or publish the app password.
 
 To generate a session secret locally:
 

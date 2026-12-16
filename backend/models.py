@@ -21,6 +21,8 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     reset_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reset_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    activation_token: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    activation_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
 

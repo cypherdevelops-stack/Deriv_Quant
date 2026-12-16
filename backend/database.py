@@ -1,173 +1,187 @@
-import asyncio
 import json
-import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import delete, event, select, update, func
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from backend.models import Base, User, AppSettings, Candle1M, Signal, PaperTrade, SystemEvent
+
 
 class Database:
-    """Small SQLite persistence layer using the Python standard library only.
-
-    All methods are async and serialized to prevent overlapping operations on the
-    shared connection. Database statements are intentionally short and local.
-    """
-    def __init__(self, path: str):
+    def __init__(self, path: str, database_url: str | None = None):
         self.path = Path(path)
-        self.connection: sqlite3.Connection | None = None
-        self._lock = asyncio.Lock()
+        self.database_url = database_url or f"sqlite+aiosqlite:///{path}"
+        if self.database_url.startswith("sqlite"):
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.engine = create_async_engine(self.database_url, echo=False, pool_pre_ping=True)
+        if self.database_url.startswith("sqlite"):
+            @event.listens_for(self.engine.sync_engine, "connect")
+            def set_sqlite_pragma(dbapi_connection, _):
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.close()
+        self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False, class_=AsyncSession)
 
     async def initialize(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.path, check_same_thread=False)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA journal_mode=WAL")
-        self.connection.execute("PRAGMA foreign_keys=ON")
-        self.connection.executescript("""
-        CREATE TABLE IF NOT EXISTS app_settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            payload TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS signals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            strategy TEXT NOT NULL,
-            direction TEXT NOT NULL,
-            confidence REAL NOT NULL,
-            price REAL NOT NULL,
-            reason TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_signals_created ON signals(created_at DESC);
-        CREATE TABLE IF NOT EXISTS paper_trades (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            signal_id INTEGER,
-            opened_at TEXT NOT NULL,
-            closed_at TEXT,
-            symbol TEXT NOT NULL,
-            strategy TEXT NOT NULL,
-            direction TEXT NOT NULL,
-            entry_price REAL NOT NULL,
-            exit_price REAL,
-            stake REAL NOT NULL,
-            payout_rate REAL NOT NULL,
-            duration_ticks INTEGER NOT NULL,
-            ticks_elapsed INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL,
-            outcome TEXT,
-            pnl REAL,
-            FOREIGN KEY(signal_id) REFERENCES signals(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_paper_status ON paper_trades(status);
-        CREATE INDEX IF NOT EXISTS idx_paper_opened ON paper_trades(opened_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_paper_closed ON paper_trades(closed_at DESC);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_signal_unique ON paper_trades(signal_id) WHERE signal_id IS NOT NULL;
-        """)
-        self.connection.commit()
-
-    def _db(self) -> sqlite3.Connection:
-        if self.connection is None:
-            raise RuntimeError("Database has not been initialized")
-        return self.connection
+        async with self.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with self.sessionmaker() as session:
+            row = await session.scalar(select(AppSettings).limit(1))
+            if not row:
+                session.add(AppSettings(
+                    selected_symbols=["R_10", "R_25", "R_50", "R_75", "R_100"],
+                    enabled_strategies=["trend", "mean_reversion", "breakout"],
+                    paper_enabled=False, auto_paper_enabled=False, paper_balance=1000.0,
+                    stake=1.0, assumed_payout=0.8, tick_duration=20,
+                    max_open_positions=5, daily_loss_limit=20.0,
+                ))
+                await session.commit()
 
     async def close(self) -> None:
-        async with self._lock:
-            if self.connection is not None:
-                self.connection.close()
-                self.connection = None
+        await self.engine.dispose()
 
     async def get_setting(self, key: str, default: Any = None) -> Any:
-        async with self._lock:
-            row = self._db().execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
-            return json.loads(row["value"]) if row else default
+        if key == "runtime_config":
+            async with self.sessionmaker() as session:
+                row = await session.scalar(select(AppSettings).limit(1))
+                if not row:
+                    return default
+                return {
+                    "selected_symbols": row.selected_symbols or [],
+                    "enabled_strategies": row.enabled_strategies or [],
+                    "paper_enabled": row.paper_enabled,
+                    "auto_paper": row.auto_paper_enabled,
+                    "paper_balance": row.paper_balance,
+                    "stake": row.stake,
+                    "payout_rate": row.assumed_payout,
+                    "duration_ticks": row.tick_duration,
+                    "max_open_positions": row.max_open_positions,
+                    "daily_loss_limit": row.daily_loss_limit,
+                }
+        return default
 
     async def set_setting(self, key: str, value: Any) -> None:
-        async with self._lock:
-            db = self._db()
-            db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
-            db.commit()
+        if key != "runtime_config":
+            return
+        async with self.sessionmaker() as session:
+            row = await session.scalar(select(AppSettings).limit(1))
+            if not row:
+                row = AppSettings(); session.add(row)
+            row.selected_symbols = value.get("selected_symbols", row.selected_symbols or [])
+            row.enabled_strategies = value.get("enabled_strategies", row.enabled_strategies or [])
+            row.paper_enabled = bool(value.get("paper_enabled", row.paper_enabled))
+            row.auto_paper_enabled = bool(value.get("auto_paper", value.get("auto_paper_enabled", row.auto_paper_enabled)))
+            row.paper_balance = float(value.get("paper_balance", row.paper_balance))
+            row.stake = float(value.get("stake", row.stake))
+            row.assumed_payout = float(value.get("payout_rate", value.get("assumed_payout", row.assumed_payout)))
+            row.tick_duration = int(value.get("duration_ticks", value.get("tick_duration", row.tick_duration)))
+            row.max_open_positions = int(value.get("max_open_positions", row.max_open_positions))
+            row.daily_loss_limit = float(value.get("daily_loss_limit", row.daily_loss_limit))
+            await session.commit()
 
     async def add_event(self, event_type: str, payload: dict, created_at: str) -> int:
-        async with self._lock:
-            db = self._db()
-            cur = db.execute("INSERT INTO events(created_at,event_type,payload) VALUES(?,?,?)", (created_at, event_type, json.dumps(payload)))
-            db.commit()
-            return int(cur.lastrowid)
+        level = payload.pop("level", "INFO") if isinstance(payload, dict) else "INFO"
+        category = str(event_type)
+        message = str(payload.get("message", json.dumps(payload, default=str)))
+        async with self.sessionmaker() as session:
+            item = SystemEvent(timestamp=self._parse_dt(created_at), level=level, category=category, message=message)
+            session.add(item); await session.commit(); await session.refresh(item)
+            return item.id
 
-    async def recent_events(self, limit: int = 50) -> list[dict]:
-        async with self._lock:
-            rows = self._db().execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-            return [{"id": r["id"], "created_at": r["created_at"], "type": r["event_type"], **json.loads(r["payload"])} for r in rows]
+    async def log_event(self, level: str, category: str, message: str) -> int:
+        return await self.add_event(category, {"level": level, "message": message}, datetime.now(timezone.utc).isoformat())
+
+    async def recent_events(self, limit: int = 100) -> list[dict]:
+        async with self.sessionmaker() as session:
+            rows = (await session.scalars(select(SystemEvent).order_by(SystemEvent.id.desc()).limit(limit))).all()
+            return [{"id": r.id, "created_at": r.timestamp.isoformat(), "timestamp": r.timestamp.isoformat(), "level": r.level, "type": r.category, "category": r.category, "message": r.message} for r in rows]
 
     async def add_signal(self, signal: dict) -> int:
-        async with self._lock:
-            db = self._db()
-            cur = db.execute("INSERT INTO signals(created_at,symbol,strategy,direction,confidence,price,reason) VALUES(?,?,?,?,?,?,?)", (signal["created_at"], signal["symbol"], signal["strategy"], signal["direction"], signal["confidence"], signal["price"], signal["reason"]))
-            db.commit()
-            return int(cur.lastrowid)
+        async with self.sessionmaker() as session:
+            item = Signal(timestamp=self._parse_dt(signal.get("created_at", signal.get("timestamp"))), symbol=signal["symbol"], strategy=signal["strategy"], direction=signal["direction"], confidence=float(signal["confidence"]), quote=float(signal.get("price", signal.get("quote", 0))), reason=signal["reason"])
+            session.add(item); await session.commit(); await session.refresh(item)
+            return item.id
 
     async def recent_signals(self, limit: int = 100) -> list[dict]:
-        async with self._lock:
-            rows = self._db().execute("SELECT * FROM signals ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-            return [dict(r) for r in rows]
+        async with self.sessionmaker() as session:
+            rows = (await session.scalars(select(Signal).order_by(Signal.id.desc()).limit(limit))).all()
+            return [{"id": r.id, "created_at": r.timestamp.isoformat(), "timestamp": r.timestamp.isoformat(), "symbol": r.symbol, "strategy": r.strategy, "direction": r.direction, "confidence": r.confidence, "price": r.quote, "quote": r.quote, "reason": r.reason} for r in rows]
 
     async def get_signal(self, signal_id: int) -> dict | None:
-        async with self._lock:
-            row = self._db().execute("SELECT * FROM signals WHERE id=?", (signal_id,)).fetchone()
-            return dict(row) if row else None
+        async with self.sessionmaker() as session:
+            r = await session.get(Signal, signal_id)
+            return None if not r else {"id": r.id, "created_at": r.timestamp.isoformat(), "symbol": r.symbol, "strategy": r.strategy, "direction": r.direction, "confidence": r.confidence, "price": r.quote, "reason": r.reason}
 
     async def create_paper_trade(self, trade: dict) -> int:
-        async with self._lock:
-            db = self._db()
-            cur = db.execute("""INSERT INTO paper_trades(signal_id,opened_at,symbol,strategy,direction,entry_price,stake,payout_rate,duration_ticks,ticks_elapsed,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (trade.get("signal_id"), trade["opened_at"], trade["symbol"], trade["strategy"], trade["direction"], trade["entry_price"], trade["stake"], trade["payout_rate"], trade["duration_ticks"], trade.get("ticks_elapsed", 0), "OPEN"))
-            db.commit()
-            return int(cur.lastrowid)
+        async with self.sessionmaker() as session:
+            item = PaperTrade(signal_id=trade.get("signal_id"), symbol=trade["symbol"], direction=trade["direction"], stake=float(trade["stake"]), assumed_payout=float(trade.get("payout_rate", trade.get("assumed_payout", 0.8))), entry_quote=float(trade["entry_price"]), ticks_target=int(trade["duration_ticks"]), ticks_elapsed=int(trade.get("ticks_elapsed", 0)), status="OPEN", pnl=0.0, opened_at=self._parse_dt(trade["opened_at"]))
+            session.add(item)
+            try:
+                await session.commit()
+            except Exception:
+                await session.rollback(); raise
+            await session.refresh(item); return item.id
 
     async def update_trade_progress(self, trade_id: int, ticks_elapsed: int) -> None:
-        async with self._lock:
-            db = self._db()
-            db.execute("UPDATE paper_trades SET ticks_elapsed=? WHERE id=? AND status='OPEN'", (ticks_elapsed, trade_id))
-            db.commit()
+        async with self.sessionmaker() as session:
+            await session.execute(update(PaperTrade).where(PaperTrade.id == trade_id, PaperTrade.status == "OPEN").values(ticks_elapsed=ticks_elapsed)); await session.commit()
 
     async def settle_trade(self, trade_id: int, closed_at: str, exit_price: float, outcome: str, pnl: float) -> None:
-        async with self._lock:
-            db = self._db()
-            db.execute("UPDATE paper_trades SET closed_at=?,exit_price=?,outcome=?,pnl=?,status='CLOSED' WHERE id=? AND status='OPEN'", (closed_at, exit_price, outcome, pnl, trade_id))
-            db.commit()
+        status = "WON" if outcome == "WIN" else "LOST" if outcome == "LOSS" else "DRAW"
+        async with self.sessionmaker() as session:
+            await session.execute(update(PaperTrade).where(PaperTrade.id == trade_id, PaperTrade.status == "OPEN").values(exit_quote=float(exit_price), pnl=float(pnl), status=status, closed_at=self._parse_dt(closed_at)))
+            await session.commit()
 
     async def paper_pnl_since(self, start_iso: str) -> float:
-        """Return all settled paper P/L at or after an ISO-8601 UTC boundary."""
-        async with self._lock:
-            row = self._db().execute(
-                "SELECT COALESCE(SUM(COALESCE(pnl,0)),0) AS pnl FROM paper_trades WHERE status='CLOSED' AND closed_at >= ?",
-                (start_iso,),
-            ).fetchone()
-            return float(row["pnl"] or 0.0)
+        async with self.sessionmaker() as session:
+            row = await session.scalar(select(func.coalesce(func.sum(PaperTrade.pnl), 0)).where(PaperTrade.closed_at.is_not(None), PaperTrade.closed_at >= self._parse_dt(start_iso)))
+            return float(row or 0)
 
     async def has_paper_trade(self, signal_id: int) -> bool:
-        async with self._lock:
-            row = self._db().execute("SELECT 1 FROM paper_trades WHERE signal_id=? LIMIT 1", (signal_id,)).fetchone()
-            return row is not None
+        async with self.sessionmaker() as session:
+            row = await session.scalar(select(PaperTrade.id).where(PaperTrade.signal_id == signal_id).limit(1)); return row is not None
 
     async def open_paper_trades(self) -> list[dict]:
-        async with self._lock:
-            rows = self._db().execute("SELECT * FROM paper_trades WHERE status='OPEN' ORDER BY id").fetchall()
-            return [dict(r) for r in rows]
+        async with self.sessionmaker() as session:
+            rows = (await session.scalars(select(PaperTrade).where(PaperTrade.status == "OPEN").order_by(PaperTrade.id))).all(); return [self._trade_dict(r) for r in rows]
 
     async def recent_paper_trades(self, limit: int = 100) -> list[dict]:
-        async with self._lock:
-            rows = self._db().execute("SELECT * FROM paper_trades ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-            return [dict(r) for r in rows]
+        async with self.sessionmaker() as session:
+            rows = (await session.scalars(select(PaperTrade).order_by(PaperTrade.id.desc()).limit(limit))).all(); return [self._trade_dict(r) for r in rows]
 
     async def paper_stats(self) -> dict:
-        async with self._lock:
-            row = self._db().execute("""SELECT COUNT(*) AS total, SUM(CASE WHEN status='OPEN' THEN 1 ELSE 0 END) AS open_count, SUM(CASE WHEN status='CLOSED' THEN 1 ELSE 0 END) AS closed_count, SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END) AS losses, SUM(CASE WHEN outcome='DRAW' THEN 1 ELSE 0 END) AS draws, SUM(CASE WHEN status='CLOSED' THEN COALESCE(pnl,0) ELSE 0 END) AS pnl FROM paper_trades""").fetchone()
-            data = {k: (v or 0) for k, v in dict(row).items()}
-            closed = data["wins"] + data["losses"]
-            data["win_rate"] = round((data["wins"] / closed) * 100, 2) if closed else 0.0
-            return data
+        async with self.sessionmaker() as session:
+            rows = (await session.scalars(select(PaperTrade))).all()
+            total = len(rows); open_count = sum(r.status == "OPEN" for r in rows)
+            closed = [r for r in rows if r.status != "OPEN"]
+            wins = sum(r.status in ("WON", "WIN") for r in closed); losses = sum(r.status in ("LOST", "LOSS") for r in closed); draws = sum(r.status in ("DRAW",) for r in closed)
+            pnl = sum(r.pnl or 0 for r in closed)
+            return {"total": total, "open_count": open_count, "closed_count": len(closed), "wins": wins, "losses": losses, "draws": draws, "pnl": round(pnl, 2), "win_rate": round(wins / max(wins + losses, 1) * 100, 2)}
+
+    async def upsert_candle(self, symbol: str, bucket_ts: datetime, values: dict) -> None:
+        async with self.sessionmaker() as session:
+            row = await session.scalar(select(Candle1M).where(Candle1M.symbol == symbol, Candle1M.bucket_ts == bucket_ts))
+            if row:
+                row.high = max(row.high, values["high"]); row.low = min(row.low, values["low"]); row.close = values["close"]; row.tick_count += values["tick_count"]
+            else:
+                session.add(Candle1M(symbol=symbol, bucket_ts=bucket_ts, open=values["open"], high=values["high"], low=values["low"], close=values["close"], tick_count=values["tick_count"]))
+            await session.commit()
+
+    async def recent_candles(self, symbol: str, limit: int = 500) -> list[dict]:
+        async with self.sessionmaker() as session:
+            rows = (await session.scalars(select(Candle1M).where(Candle1M.symbol == symbol).order_by(Candle1M.bucket_ts.desc()).limit(limit))).all()
+            return [{"symbol": r.symbol, "bucket_ts": r.bucket_ts.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "tick_count": r.tick_count} for r in reversed(rows)]
+
+    @staticmethod
+    def _parse_dt(value: str | datetime | None) -> datetime:
+        if isinstance(value, datetime): return value
+        if not value: return datetime.now(timezone.utc)
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    @staticmethod
+    def _trade_dict(r: PaperTrade) -> dict:
+        outcome = "WIN" if r.status in ("WON", "WIN") else "LOSS" if r.status in ("LOST", "LOSS") else "DRAW" if r.status == "DRAW" else None
+        return {"id": r.id, "signal_id": r.signal_id, "symbol": r.symbol, "strategy": "", "direction": r.direction, "entry_price": r.entry_quote, "exit_price": r.exit_quote, "entry_quote": r.entry_quote, "exit_quote": r.exit_quote, "stake": r.stake, "payout_rate": r.assumed_payout, "assumed_payout": r.assumed_payout, "duration_ticks": r.ticks_target, "ticks_target": r.ticks_target, "ticks_elapsed": r.ticks_elapsed, "status": "CLOSED" if outcome else r.status, "outcome": outcome, "pnl": r.pnl or 0.0, "opened_at": r.opened_at.isoformat(), "closed_at": r.closed_at.isoformat() if r.closed_at else None}

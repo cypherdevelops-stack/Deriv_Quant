@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
-import sqlite3
 import asyncio
+from sqlalchemy.exc import IntegrityError
 
 from backend.market_data import DerivMarketData, utc_now
 from backend.strategies import evaluate, STRATEGY_INFO
@@ -41,12 +41,21 @@ class Runtime:
             selected_symbols=self.config["selected_symbols"],
             reconnect_max=settings.reconnect_max_seconds,
         )
+        self._candles: dict[str, dict] = {}
 
     async def start(self):
         saved = await self.db.get_setting("runtime_config", {})
         self.config.update(saved or {})
         self.config["auto_paper"] = bool(self.config.get("auto_paper", False))
         self.open_trades = await self.db.open_paper_trades()
+        for symbol in self.config["selected_symbols"]:
+            candles = await self.db.recent_candles(symbol, 500)
+            if candles:
+                self._candles[symbol] = {
+                    "bucket": datetime.fromisoformat(candles[-1]["bucket_ts"]),
+                    "open": candles[-1]["open"], "high": candles[-1]["high"],
+                    "low": candles[-1]["low"], "close": candles[-1]["close"], "tick_count": candles[-1]["tick_count"],
+                }
         await self.market_data.set_selected_symbols(self.config["selected_symbols"])
         await self.market_data.start()
         self.run_status = "running"
@@ -71,6 +80,22 @@ class Runtime:
         await self.publish({"type": event_type, **data})
 
     async def process_tick(self, symbol: str, price: float, epoch: int):
+        stamp = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        bucket = stamp.replace(second=0, microsecond=0)
+        candle = self._candles.get(symbol)
+        if candle and candle["bucket"] != bucket:
+            await self.db.upsert_candle(symbol, candle["bucket"], candle)
+            candle = None
+        if candle is None:
+            candle = {"bucket": bucket, "open": price, "high": price, "low": price, "close": price, "tick_count": 1}
+        else:
+            candle["high"] = max(candle["high"], price)
+            candle["low"] = min(candle["low"], price)
+            candle["close"] = price
+            candle["tick_count"] += 1
+        self._candles[symbol] = candle
+        await self.db.upsert_candle(symbol, bucket, candle)
+
         # First progress and settle simulated positions. Serialize this with manual
         # entries and account resets so concurrent API requests cannot overdraw the
         # virtual balance or exceed the configured position limit.
@@ -172,7 +197,7 @@ class Runtime:
         }
         try:
             trade_id = await self.db.create_paper_trade(trade)
-        except sqlite3.IntegrityError as exc:
+        except IntegrityError as exc:
             raise ValueError("A paper position has already been opened for this signal") from exc
         trade["id"] = trade_id
         trade["status"] = "OPEN"

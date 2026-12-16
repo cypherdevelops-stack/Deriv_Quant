@@ -5,17 +5,24 @@ import hashlib
 import hmac
 import secrets
 import time
+import smtplib
+from email.message import EmailMessage
+from datetime import datetime, timedelta, timezone
+import os
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, Depends, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
+from sqlalchemy import select, func
 
 from backend.config import settings
 from backend.database import Database
 from backend.runtime import Runtime
 from backend.services import EventHub
 from backend.strategies import STRATEGY_INFO
+from backend.models import User, SystemEvent
+from backend.auth import hash_password, verify_password, session_value, valid_session, get_current_user, require_admin, public_profile, reset_token_hash
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -26,12 +33,18 @@ logger = logging.getLogger("deriv_quant")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if settings.app_host not in ("127.0.0.1", "localhost", "::1"):
-        if not settings.app_password or len(settings.app_password) < 14:
-            raise RuntimeError("Remote binding requires APP_PASSWORD with at least 14 characters. Set APP_PASSWORD before hosting.")
         if not settings.session_secret or len(settings.session_secret) < 32:
             raise RuntimeError("Remote binding requires SESSION_SECRET with at least 32 characters.")
-    db = Database(settings.database_path)
+    database_url = settings.database_url or f"sqlite+aiosqlite:///{settings.database_path}"
+    db = Database(settings.database_path, database_url)
     await db.initialize()
+    async with db.sessionmaker() as session:
+        count = await session.scalar(select(func.count()).select_from(User))
+        if count == 0 and (settings.admin_email or settings.admin_username):
+            username = settings.admin_username or "admin"
+            email = settings.admin_email or f"{username}@localhost"
+            session.add(User(username=username, email=email, password_hash=hash_password(secrets.token_urlsafe(18)), role="admin", is_active=True))
+            await session.commit()
     hub = EventHub()
     runtime = Runtime(db, hub, settings)
     app.state.db, app.state.event_hub, app.state.runtime = db, hub, runtime
@@ -51,40 +64,51 @@ app.mount("/static", StaticFiles(directory=FRONTEND_DIR / "static"), name="stati
 
 def _session_value(username: str, expiry: int) -> str:
     secret = settings.session_secret or "local-development-session-secret-change-this"
-    payload = f"{username}:{expiry}"
-    signature = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
-    return f"{payload}:{signature}"
+    return session_value(username, expiry, secret)
 
 
 def _valid_session(value: str | None) -> bool:
-    if not settings.app_password:
-        return True
-    if not value:
-        return False
-    try:
-        username, expiry_text, signature = value.split(":", 2)
-        expiry = int(expiry_text)
-        if username != settings.app_username or expiry < int(time.time()):
-            return False
-        expected = _session_value(username, expiry).rsplit(":", 1)[1]
-        return hmac.compare_digest(signature, expected)
-    except (ValueError, TypeError):
-        return False
+    secret = settings.session_secret or "local-development-session-secret-change-this"
+    return valid_session(value, secret) is not None
 
 
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
     path = request.url.path
-    public_paths = {"/api/health", "/api/auth/login"}
-    if settings.app_password and path.startswith("/api/") and path not in public_paths:
-        if not _valid_session(request.cookies.get("dq_session")):
+    public_paths = {"/api/health", "/api/auth/login", "/api/auth/signup", "/api/auth/logout", "/api/auth/forgot-password", "/api/auth/reset-password"}
+    if path.startswith("/api/") and path not in public_paths:
+        cookie = request.cookies.get("dq_session")
+        username = valid_session(cookie, settings.session_secret or "local-development-session-secret-change-this")
+        if not username:
             return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        db = getattr(request.app.state, "db", None)
+        if db:
+            async with db.sessionmaker() as session:
+                user = await session.scalar(select(User).where(User.username == username))
+                if not user or not user.is_active:
+                    return JSONResponse({"detail": "Authentication required"}, status_code=401)
     return await call_next(request)
 
 
 class LoginRequest(BaseModel):
-    username: str
+    username: str | None = None
+    username_or_email: str | None = None
     password: str
+
+
+class SignupRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class ForgotRequest(BaseModel):
+    email: str
+
+
+class ResetRequest(BaseModel):
+    token: str
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class SettingsUpdate(BaseModel):
@@ -114,27 +138,104 @@ class BacktestRequest(BaseModel):
     count: int = Field(default=3000, ge=100, le=10000)
 
 
+class AdminUserUpdate(BaseModel):
+    is_active: bool | None = None
+    role: str | None = None
+
+
+class AdminPasswordReset(BaseModel):
+    temporary_password: str = Field(min_length=8, max_length=128)
+
+
 def runtime():
     return app.state.runtime
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index():
-    return (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+@app.get("/")
+async def index(request: Request):
+    cookie = request.cookies.get("dq_session")
+    username = valid_session(cookie, settings.session_secret or "local-development-session-secret-change-this")
+    if not username:
+        return RedirectResponse("/login", status_code=302)
+    db = getattr(request.app.state, "db", None)
+    if not db:
+        return RedirectResponse("/login", status_code=302)
+    async with db.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.username == username))
+        if user and user.is_active:
+            return RedirectResponse("/dashboard", status_code=302)
+        else:
+            return RedirectResponse("/login", status_code=302)
+
+
+@app.get("/login", response_class=HTMLResponse)
+@app.get("/signup", response_class=HTMLResponse)
+@app.get("/forgot-password", response_class=HTMLResponse)
+async def auth_pages(request: Request):
+    cookie = request.cookies.get("dq_session")
+    username = valid_session(cookie, settings.session_secret or "local-development-session-secret-change-this")
+    if username:
+        return RedirectResponse("/dashboard", status_code=302)
+    name = request.url.path.strip("/")
+    return (FRONTEND_DIR / f"{name}.html").read_text(encoding="utf-8")
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+@app.get("/settings", response_class=HTMLResponse)
+@app.get("/admin", response_class=HTMLResponse)
+async def app_pages(request: Request):
+    cookie = request.cookies.get("dq_session")
+    username = valid_session(cookie, settings.session_secret or "local-development-session-secret-change-this")
+    if not username:
+        return RedirectResponse("/login", status_code=302)
+    db = getattr(request.app.state, "db", None)
+    if not db:
+        return RedirectResponse("/login", status_code=302)
+    async with db.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.username == username))
+        if not user or not user.is_active:
+            return RedirectResponse("/login", status_code=302)
+        if request.url.path == "/admin" and user.role != "admin":
+            return RedirectResponse("/dashboard", status_code=302)
+    name = request.url.path.strip("/")
+    return (FRONTEND_DIR / f"{name}.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/auth/signup")
+async def signup(payload: SignupRequest):
+    db = app.state.db
+    async with db.sessionmaker() as session:
+        existing = await session.scalar(select(User).where((User.username == payload.username) | (User.email == payload.email.lower())))
+        if existing:
+            raise HTTPException(status_code=409, detail="Username or email already in use")
+        count = await session.scalar(select(func.count()).select_from(User))
+        user = User(username=payload.username, email=payload.email.lower(), password_hash=hash_password(payload.password), role="admin" if count == 0 else "user", is_active=True)
+        session.add(user); await session.commit(); await session.refresh(user)
+    expiry = int(time.time()) + 12 * 60 * 60
+    response = JSONResponse(public_profile(user))
+    response.set_cookie("dq_session", _session_value(user.username, expiry), httponly=True, secure=settings.cookie_secure, samesite="lax", max_age=12 * 60 * 60, path="/")
+    return response
 
 
 @app.post("/api/auth/login")
 async def login(payload: LoginRequest):
-    if not settings.app_password:
-        return {"ok": True, "auth_required": False}
-    user_ok = secrets.compare_digest(payload.username, settings.app_username)
-    pass_ok = secrets.compare_digest(payload.password, settings.app_password)
-    if not (user_ok and pass_ok):
-        raise HTTPException(status_code=401, detail="Incorrect username or password")
+    identifier = payload.username_or_email or payload.username
+    if not identifier:
+        raise HTTPException(status_code=422, detail="Username or email is required")
+    db = app.state.db
+    async with db.sessionmaker() as session:
+        user = await session.scalar(select(User).where((User.username == identifier) | (User.email == identifier.lower())))
+        if not user:
+            if settings.app_password and settings.app_username and secrets.compare_digest(identifier, settings.app_username) and secrets.compare_digest(payload.password, settings.app_password):
+                user = User(username=settings.app_username, email=settings.admin_email or "admin@localhost", password_hash=hash_password(payload.password), role="admin", is_active=True)
+                session.add(user); await session.commit(); await session.refresh(user)
+            else:
+                raise HTTPException(status_code=401, detail="Incorrect username or password")
+        if not user.is_active or not verify_password(payload.password, user.password_hash):
+            raise HTTPException(status_code=401, detail="Incorrect username or password")
     expiry = int(time.time()) + 12 * 60 * 60
-    response = JSONResponse({"ok": True, "auth_required": True})
-    response.set_cookie("dq_session", _session_value(settings.app_username, expiry), httponly=True,
-                        secure=settings.cookie_secure, samesite="strict", max_age=12 * 60 * 60, path="/")
+    response = JSONResponse(public_profile(user))
+    response.set_cookie("dq_session", _session_value(user.username, expiry), httponly=True, secure=settings.cookie_secure, samesite="lax", max_age=12 * 60 * 60, path="/")
     return response
 
 
@@ -145,9 +246,77 @@ async def logout():
     return response
 
 
+@app.get("/api/auth/me")
+async def auth_me(user: User = Depends(get_current_user)):
+    return public_profile(user)
+
+
+@app.post("/api/auth/forgot-password")
+async def forgot_password(payload: ForgotRequest):
+    db = app.state.db
+    async with db.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.email == payload.email.lower()))
+        if user:
+            token = secrets.token_urlsafe(32)
+            user.reset_token = reset_token_hash(token)
+            user.reset_token_expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+            await session.commit()
+            smtp_host = os.getenv("SMTP_HOST", "")
+            if smtp_host:
+                try:
+                    msg = EmailMessage(); msg["Subject"] = "Deriv Quant password reset"; msg["To"] = user.email; msg.set_content(f"Use this reset token: {token}")
+                    with smtplib.SMTP(smtp_host, int(os.getenv("SMTP_PORT", "587"))) as server:
+                        if os.getenv("SMTP_USE_TLS", "true").lower() in ("1", "true", "yes"):
+                            server.starttls()
+                        smtp_user = os.getenv("SMTP_USER", "")
+                        if smtp_user:
+                            server.login(smtp_user, os.getenv("SMTP_PASSWORD", ""))
+                        msg["From"] = os.getenv("SMTP_FROM", smtp_user or "no-reply@deriv-quant.local")
+                        server.send_message(msg)
+                except Exception as exc:
+                    logger.warning("Password reset email failed: %s", exc)
+            else:
+                logger.warning("PASSWORD RESET TOKEN for %s: %s", user.email, token)
+    return {"ok": True, "message": "If an account exists, password reset instructions have been sent."}
+
+
+@app.post("/api/auth/reset-password")
+async def reset_password(payload: ResetRequest):
+    db = app.state.db
+    digest = reset_token_hash(payload.token)
+    async with db.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.reset_token == digest))
+        if not user or not user.reset_token_expires_at:
+            raise HTTPException(status_code=400, detail="Invalid or expired reset token")
+        expires = user.reset_token_expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires < datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="Invalid or expired reset token")
+        user.password_hash = hash_password(payload.new_password)
+        user.reset_token = None
+        user.reset_token_expires_at = None
+        await session.commit()
+    return {"ok": True, "message": "Password updated"}
+
+
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "application": "deriv-quant", "version": "0.2.0", "real_trading_enabled": False}
+    feed = runtime().market_data.snapshot()
+    db_ok = True
+    try:
+        async with app.state.db.sessionmaker() as session:
+            await session.execute(select(1))
+    except Exception:
+        db_ok = False
+    last_tick = runtime().market_data.last_tick_at
+    age = None
+    if last_tick:
+        try:
+            age = max(0.0, time.time() - datetime.fromisoformat(last_tick).timestamp())
+        except Exception:
+            age = None
+    return {"status": "ok", "feed_connected": bool(feed["connected"]), "last_tick_age_seconds": age, "db_ok": db_ok}
 
 
 @app.get("/api/status")
@@ -274,9 +443,68 @@ async def backtest(payload: BacktestRequest):
         raise HTTPException(status_code=502, detail=f"Could not retrieve/evaluate Deriv history: {exc}")
 
 
+@app.get("/api/admin/users")
+async def admin_users(admin: User = Depends(require_admin)):
+    async with app.state.db.sessionmaker() as session:
+        users = (await session.scalars(select(User).order_by(User.id))).all()
+        return [{"id": u.id, "username": u.username, "email": u.email, "role": u.role, "is_active": u.is_active, "created_at": u.created_at.isoformat()} for u in users]
+
+
+@app.patch("/api/admin/users/{user_id}")
+async def admin_update_user(user_id: int, payload: AdminUserUpdate, admin: User = Depends(require_admin)):
+    async with app.state.db.sessionmaker() as session:
+        user = await session.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        if payload.role not in (None, "admin", "user"):
+            raise HTTPException(status_code=422, detail="Invalid role")
+        if user.id == admin.id and payload.is_active is False:
+            raise HTTPException(status_code=409, detail="Cannot deactivate your own account")
+        if payload.role is not None and payload.role != "admin" and user.role == "admin":
+            admins = await session.scalar(select(func.count()).select_from(User).where(User.role == "admin", User.is_active == True))
+            if admins <= 1:
+                raise HTTPException(status_code=409, detail="Cannot remove the last administrator")
+        user.is_active = payload.is_active if payload.is_active is not None else user.is_active
+        user.role = payload.role if payload.role is not None else user.role
+        await session.commit()
+        await session.refresh(user)
+        return public_profile(user)
+
+
+@app.post("/api/admin/users/{user_id}/reset-password")
+async def admin_reset_password(user_id: int, payload: AdminPasswordReset, admin: User = Depends(require_admin)):
+    async with app.state.db.sessionmaker() as session:
+        user = await session.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        user.password_hash = hash_password(payload.temporary_password)
+        user.reset_token = None
+        user.reset_token_expires_at = None
+        await session.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/paper/reset")
+async def admin_reset_paper(admin: User = Depends(require_admin)):
+    await runtime().reset_paper_account(1000.0)
+    return {"ok": True, "balance": 1000.0}
+
+
+@app.get("/api/admin/events")
+async def admin_events(limit: int = 100, admin: User = Depends(require_admin)):
+    limit = max(1, min(limit, 500))
+    return await app.state.db.recent_events(limit)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    if settings.app_password and not _valid_session(websocket.cookies.get("dq_session")):
+    username = valid_session(websocket.cookies.get("dq_session"), settings.session_secret or "local-development-session-secret-change-this")
+    if not username:
+        await websocket.close(code=4401, reason="Authentication required")
+        return
+    async with app.state.db.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.username == username))
+    if not user or not user.is_active:
         await websocket.close(code=4401, reason="Authentication required")
         return
     await websocket.accept()

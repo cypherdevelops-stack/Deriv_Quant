@@ -91,7 +91,7 @@ async def require_admin(user: User = Depends(get_current_user)):
 
 
 def public_profile(user: User) -> dict:
-    return {"id": user.id, "username": user.username, "email": user.email, "role": user.role, "is_active": user.is_active}
+    return {"id": user.id, "username": user.username, "email": user.email, "role": user.role, "is_active": user.is_active, "must_change_password": user.must_change_password}
 
 
 def reset_token_hash(token: str) -> str:

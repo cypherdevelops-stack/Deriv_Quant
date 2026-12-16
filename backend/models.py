@@ -22,6 +22,7 @@ class User(Base):
     reset_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reset_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class AppSettings(Base):
@@ -96,3 +97,26 @@ class SettingKV(Base):
     __tablename__ = "setting_values"
     key: Mapped[str] = mapped_column(String(128), primary_key=True)
     value: Mapped[dict] = mapped_column(JSON)
+
+
+class SchemaMigration(Base):
+    __tablename__ = "schema_migrations"
+    revision: Mapped[str] = mapped_column(String(32), primary_key=True)
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DerivAccount(Base):
+    __tablename__ = "deriv_accounts"
+    __table_args__ = (UniqueConstraint("user_id", "login_id", name="uq_deriv_account_user_login"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    login_id: Mapped[str] = mapped_column(String(64), index=True)
+    account_type: Mapped[str] = mapped_column(String(16))
+    currency: Mapped[str] = mapped_column(String(12), default="")
+    balance: Mapped[float] = mapped_column(Float, default=0.0)
+    country: Mapped[str] = mapped_column(String(64), default="")
+    landing_company_name: Mapped[str] = mapped_column(String(128), default="")
+    token_ciphertext: Mapped[str] = mapped_column(String(2048))
+    status: Mapped[str] = mapped_column(String(16), default="connected")
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

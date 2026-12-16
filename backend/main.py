@@ -21,8 +21,9 @@ from backend.database import Database
 from backend.runtime import Runtime
 from backend.services import EventHub
 from backend.strategies import STRATEGY_INFO
-from backend.models import User, SystemEvent
+from backend.models import User, SystemEvent, DerivAccount
 from backend.auth import hash_password, verify_password, session_value, valid_session, get_current_user, require_admin, public_profile, reset_token_hash
+from backend.deriv_accounts import handshake as deriv_handshake, encrypt_token, decrypt_token
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -39,11 +40,19 @@ async def lifespan(app: FastAPI):
     db = Database(settings.database_path, database_url)
     await db.initialize()
     async with db.sessionmaker() as session:
-        count = await session.scalar(select(func.count()).select_from(User))
-        if count == 0 and (settings.admin_email or settings.admin_username):
-            username = settings.admin_username or "admin"
-            email = settings.admin_email or f"{username}@localhost"
-            session.add(User(username=username, email=email, password_hash=hash_password(secrets.token_urlsafe(18)), role="admin", is_active=True))
+        username = settings.bootstrap_admin_username
+        email = settings.bootstrap_admin_email.lower()
+        bootstrap_user = await session.scalar(select(User).where(User.username == username))
+        if bootstrap_user is None:
+            email_owner = await session.scalar(select(User).where(User.email == email))
+            if email_owner is not None:
+                raise RuntimeError(f"Bootstrap admin email {email} already belongs to username {email_owner.username!r}")
+            session.add(User(username=username, email=email, password_hash=hash_password(settings.bootstrap_admin_password), role="admin", is_active=True, must_change_password=True))
+            await session.commit()
+            logger.warning("Seeded bootstrap administrator %s. Change its temporary password immediately after login.", username)
+        else:
+            bootstrap_user.role = "admin"
+            bootstrap_user.is_active = True
             await session.commit()
     hub = EventHub()
     runtime = Runtime(db, hub, settings)
@@ -87,6 +96,8 @@ async def protect_api(request: Request, call_next):
                 user = await session.scalar(select(User).where(User.username == username))
                 if not user or not user.is_active:
                     return JSONResponse({"detail": "Authentication required"}, status_code=401)
+                if user.must_change_password and path not in {"/api/auth/me", "/api/auth/change-password"}:
+                    return JSONResponse({"detail": "Change the temporary password before continuing"}, status_code=403)
     return await call_next(request)
 
 
@@ -147,6 +158,15 @@ class AdminPasswordReset(BaseModel):
     temporary_password: str = Field(min_length=8, max_length=128)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class DerivAccountOnboard(BaseModel):
+    api_token: str = Field(min_length=8, max_length=4096)
+
+
 def runtime():
     return app.state.runtime
 
@@ -197,6 +217,8 @@ async def app_pages(request: Request):
             return RedirectResponse("/login", status_code=302)
         if request.url.path == "/admin" and user.role != "admin":
             return RedirectResponse("/dashboard", status_code=302)
+        if user.must_change_password and request.url.path != "/settings":
+            return RedirectResponse("/settings", status_code=302)
     name = request.url.path.strip("/")
     return (FRONTEND_DIR / f"{name}.html").read_text(encoding="utf-8")
 
@@ -294,6 +316,7 @@ async def reset_password(payload: ResetRequest):
         if expires < datetime.now(timezone.utc):
             raise HTTPException(status_code=400, detail="Invalid or expired reset token")
         user.password_hash = hash_password(payload.new_password)
+        user.must_change_password = False
         user.reset_token = None
         user.reset_token_expires_at = None
         await session.commit()
@@ -519,3 +542,74 @@ async def websocket_endpoint(websocket: WebSocket):
         pass
     finally:
         await hub.unsubscribe(queue)
+
+
+@app.post("/api/auth/change-password")
+async def change_password(payload: ChangePasswordRequest, user: User = Depends(get_current_user)):
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    async with app.state.db.sessionmaker() as session:
+        stored_user = await session.get(User, user.id)
+        stored_user.password_hash = hash_password(payload.new_password)
+        stored_user.must_change_password = False
+        await session.commit()
+    return {"ok": True, "message": "Password changed"}
+
+
+@app.get("/api/accounts/deriv")
+async def deriv_accounts(user: User = Depends(get_current_user)):
+    async with app.state.db.sessionmaker() as session:
+        rows = (await session.scalars(select(DerivAccount).where(DerivAccount.user_id == user.id).order_by(DerivAccount.id.desc()))).all()
+        return [{"id": row.id, "login_id": row.login_id, "account_type": row.account_type, "currency": row.currency, "balance": row.balance, "country": row.country, "landing_company_name": row.landing_company_name, "status": row.status, "added_at": row.added_at.isoformat(), "updated_at": row.updated_at.isoformat()} for row in rows]
+
+
+@app.post("/api/accounts/deriv/onboard")
+async def onboard_deriv_account(payload: DerivAccountOnboard, user: User = Depends(get_current_user)):
+    try:
+        details = await deriv_handshake(payload.api_token)
+    except (ValueError, OSError, TimeoutError) as exc:
+        raise HTTPException(status_code=400, detail=f"Deriv account handshake failed: {exc}") from exc
+    except Exception as exc:
+        logger.warning("Deriv account handshake failed for user %s: %s", user.id, exc)
+        raise HTTPException(status_code=502, detail="Could not complete the Deriv account handshake") from exc
+    async with app.state.db.sessionmaker() as session:
+        row = await session.scalar(select(DerivAccount).where(DerivAccount.user_id == user.id, DerivAccount.login_id == details["login_id"]))
+        if row:
+            row.account_type = details["account_type"]
+            row.currency = details["currency"]
+            row.balance = details["balance"]
+            row.country = details["country"]
+            row.landing_company_name = details["landing_company_name"]
+            row.token_ciphertext = encrypt_token(payload.api_token)
+            row.status = details["account_status"]
+        else:
+            row = DerivAccount(user_id=user.id, login_id=details["login_id"], account_type=details["account_type"], currency=details["currency"], balance=details["balance"], country=details["country"], landing_company_name=details["landing_company_name"], token_ciphertext=encrypt_token(payload.api_token), status=details["account_status"])
+            session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        result = {"id": row.id, "login_id": row.login_id, "account_type": row.account_type, "currency": row.currency, "balance": row.balance, "status": row.status, "country": details["country"], "landing_company_name": details["landing_company_name"], "added_at": row.added_at.isoformat()}
+    return {"ok": True, "account": result}
+
+
+@app.post("/api/accounts/deriv/{account_id}/refresh")
+async def refresh_deriv_account(account_id: int, user: User = Depends(get_current_user)):
+    async with app.state.db.sessionmaker() as session:
+        row = await session.scalar(select(DerivAccount).where(DerivAccount.id == account_id, DerivAccount.user_id == user.id))
+        if not row:
+            raise HTTPException(status_code=404, detail="Deriv account not found")
+        token = decrypt_token(row.token_ciphertext)
+    try:
+        details = await deriv_handshake(token)
+    except Exception as exc:
+        logger.warning("Deriv account refresh failed for user %s/account %s: %s", user.id, account_id, exc)
+        raise HTTPException(status_code=502, detail="Could not refresh the Deriv account handshake") from exc
+    async with app.state.db.sessionmaker() as session:
+        row = await session.get(DerivAccount, account_id)
+        row.account_type = details["account_type"]
+        row.currency = details["currency"]
+        row.balance = details["balance"]
+        row.country = details["country"]
+        row.landing_company_name = details["landing_company_name"]
+        row.status = details["account_status"]
+        await session.commit()
+    return {"ok": True, "account": {"id": account_id, **details}}

@@ -23,11 +23,28 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _local_secret() -> str:
+    secret_path = BASE_DIR / ".local_session_secret"
+    try:
+        secret = secret_path.read_text(encoding="ascii").strip()
+        if len(secret) >= 32:
+            return secret
+    except OSError:
+        pass
+    secret = secrets.token_urlsafe(48)
+    secret_path.write_text(secret, encoding="ascii")
+    try:
+        secret_path.chmod(0o600)
+    except OSError:
+        pass
+    return secret
+
+
 _APP_HOST = os.getenv("APP_HOST", "127.0.0.1")
 _LOCAL = _APP_HOST in ("127.0.0.1", "localhost", "::1")
 _CONFIGURED_SECRET = os.getenv("SESSION_SECRET", "")
-if not _CONFIGURED_SECRET:
-    _CONFIGURED_SECRET = secrets.token_urlsafe(48) if _LOCAL else ""
+if not _CONFIGURED_SECRET and _LOCAL:
+    _CONFIGURED_SECRET = _local_secret()
 
 
 @dataclass(frozen=True)
@@ -39,6 +56,7 @@ class Settings:
     database_url: str = os.getenv("DATABASE_URL", "")
     deriv_app_id: str = os.getenv("DERIV_APP_ID", "1089")
     deriv_ws_url: str = os.getenv("DERIV_WS_URL", "wss://api.derivws.com/trading/v1/options/ws/public")
+    deriv_account_ws_url: str = os.getenv("DERIV_ACCOUNT_WS_URL", "wss://ws.derivws.com/websockets/v3")
     reconnect_max_seconds: int = _env_int("RECONNECT_MAX_SECONDS", 30)
     app_username: str = os.getenv("APP_USERNAME", "")
     app_password: str = os.getenv("APP_PASSWORD", "")
@@ -46,6 +64,9 @@ class Settings:
     admin_username: str = os.getenv("ADMIN_USERNAME", "")
     session_secret: str = _CONFIGURED_SECRET
     cookie_secure: bool = os.getenv("COOKIE_SECURE", "false").lower() in ("1", "true", "yes")
+    bootstrap_admin_username: str = os.getenv("BOOTSTRAP_ADMIN_USERNAME", os.getenv("ADMIN_USERNAME", "cypher"))
+    bootstrap_admin_email: str = os.getenv("BOOTSTRAP_ADMIN_EMAIL", os.getenv("ADMIN_EMAIL", "cypherdevelops@gmail.com"))
+    bootstrap_admin_password: str = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "12345")
 
 
 settings = Settings()

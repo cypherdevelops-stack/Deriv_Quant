@@ -42,6 +42,8 @@ class Runtime:
             reconnect_max=settings.reconnect_max_seconds,
         )
         self._candles: dict[str, dict] = {}
+        self._candle_queue: asyncio.Queue[tuple[str, datetime, dict]] = asyncio.Queue()
+        self._candle_writer_task: asyncio.Task | None = None
 
     async def start(self):
         saved = await self.db.get_setting("runtime_config", {})
@@ -51,18 +53,27 @@ class Runtime:
         for symbol in self.config["selected_symbols"]:
             candles = await self.db.recent_candles(symbol, 500)
             if candles:
+                bucket_ts = datetime.fromisoformat(candles[-1]["bucket_ts"])
+                if bucket_ts.tzinfo is None:
+                    bucket_ts = bucket_ts.replace(tzinfo=timezone.utc)
                 self._candles[symbol] = {
-                    "bucket": datetime.fromisoformat(candles[-1]["bucket_ts"]),
+                    "bucket": bucket_ts,
                     "open": candles[-1]["open"], "high": candles[-1]["high"],
                     "low": candles[-1]["low"], "close": candles[-1]["close"], "tick_count": candles[-1]["tick_count"],
                 }
         await self.market_data.set_selected_symbols(self.config["selected_symbols"])
+        self._candle_writer_task = asyncio.create_task(self._write_candles(), name="deriv-candle-writer")
         await self.market_data.start()
         self.run_status = "running"
         await self.log_event("system", {"message": "Deriv Quant started in live-data / paper-only mode"})
 
     async def stop(self):
         await self.market_data.stop()
+        if self._candle_writer_task:
+            await self._candle_queue.join()
+            self._candle_writer_task.cancel()
+            await asyncio.gather(self._candle_writer_task, return_exceptions=True)
+            self._candle_writer_task = None
         self.run_status = "stopped"
 
     async def publish(self, event: dict):
@@ -94,7 +105,7 @@ class Runtime:
             candle["close"] = price
             candle["tick_count"] += 1
         self._candles[symbol] = candle
-        await self.db.upsert_candle(symbol, bucket, candle)
+        self._candle_queue.put_nowait((symbol, bucket, {key: value for key, value in candle.items() if key != "bucket"}))
 
         # First progress and settle simulated positions. Serialize this with manual
         # entries and account resets so concurrent API requests cannot overdraw the
@@ -265,3 +276,21 @@ class Runtime:
             "strategies": [{"id": key, **value, "enabled": key in self.config["enabled_strategies"], "signals": self.engine_counts.get(key, 0)} for key, value in STRATEGY_INFO.items()],
             "paper": {**stats, "balance": self.config["paper_balance"]},
         }
+
+    async def _write_candles(self):
+        while True:
+            first = await self._candle_queue.get()
+            updates = {(first[0], first[1]): first[2]}
+            try:
+                await asyncio.sleep(0.15)
+                while True:
+                    try:
+                        symbol, bucket, values = self._candle_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    updates[(symbol, bucket)] = values
+                    self._candle_queue.task_done()
+                for (symbol, bucket), values in updates.items():
+                    await self.db.upsert_candle(symbol, bucket, values)
+            finally:
+                self._candle_queue.task_done()

@@ -26,19 +26,84 @@ class Database:
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False, class_=AsyncSession)
 
     async def initialize(self) -> None:
+        legacy_tables = {}
+        if self.database_url.startswith("sqlite"):
+            async with self.engine.begin() as conn:
+                for name, required in (("app_settings", {"id", "selected_symbols"}), ("signals", {"timestamp", "quote"}), ("paper_trades", {"assumed_payout", "entry_quote"})):
+                    exists = await conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,))
+                    if exists.first():
+                        columns = {row[1] for row in (await conn.exec_driver_sql(f"PRAGMA table_info({name})")).all()}
+                        if not required.issubset(columns):
+                            legacy = f"{name}_legacy"
+                            await conn.exec_driver_sql(f"ALTER TABLE {name} RENAME TO {legacy}")
+                            legacy_tables[name] = legacy
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         async with self.sessionmaker() as session:
             row = await session.scalar(select(AppSettings).limit(1))
             if not row:
+                legacy_config = {}
+                legacy_name = legacy_tables.get("app_settings")
+                if legacy_name:
+                    async with self.engine.connect() as conn:
+                        result = await conn.exec_driver_sql(f"SELECT value FROM {legacy_name} WHERE key='runtime_config' LIMIT 1")
+                        record = result.first()
+                        if record:
+                            try:
+                                legacy_config = json.loads(record[0])
+                            except (TypeError, json.JSONDecodeError):
+                                legacy_config = {}
                 session.add(AppSettings(
-                    selected_symbols=["R_10", "R_25", "R_50", "R_75", "R_100"],
-                    enabled_strategies=["trend", "mean_reversion", "breakout"],
-                    paper_enabled=False, auto_paper_enabled=False, paper_balance=1000.0,
-                    stake=1.0, assumed_payout=0.8, tick_duration=20,
-                    max_open_positions=5, daily_loss_limit=20.0,
+                    selected_symbols=legacy_config.get("selected_symbols", ["R_10", "R_25", "R_50", "R_75", "R_100"]),
+                    enabled_strategies=legacy_config.get("enabled_strategies", ["trend", "mean_reversion", "breakout"]),
+                    paper_enabled=legacy_config.get("paper_enabled", False), auto_paper_enabled=legacy_config.get("auto_paper", False),
+                    paper_balance=legacy_config.get("paper_balance", 1000.0), stake=legacy_config.get("stake", 1.0),
+                    assumed_payout=legacy_config.get("payout_rate", 0.8), tick_duration=legacy_config.get("duration_ticks", 20),
+                    max_open_positions=legacy_config.get("max_open_positions", 5), daily_loss_limit=legacy_config.get("daily_loss_limit", 20.0),
                 ))
                 await session.commit()
+            await self._migrate_legacy_rows(legacy_tables)
+
+    async def _migrate_legacy_rows(self, legacy_tables: dict[str, str]) -> None:
+        async with self.sessionmaker() as session:
+            if "signals" in legacy_tables and not await session.scalar(select(func.count()).select_from(Signal)):
+                async with self.engine.connect() as conn:
+                    rows = (await conn.exec_driver_sql(f"SELECT id, created_at, symbol, strategy, direction, confidence, price, reason FROM {legacy_tables['signals']} ORDER BY id")).mappings().all()
+                for r in rows:
+                    session.add(Signal(id=r["id"], timestamp=self._parse_dt(r["created_at"]), symbol=r["symbol"], strategy=r["strategy"], direction=r["direction"], confidence=r["confidence"], quote=r["price"], reason=r["reason"]))
+                await session.commit()
+            if "paper_trades" in legacy_tables and not await session.scalar(select(func.count()).select_from(PaperTrade)):
+                async with self.engine.connect() as conn:
+                    rows = (await conn.exec_driver_sql(f"SELECT id, signal_id, opened_at, closed_at, symbol, direction, entry_price, exit_price, stake, payout_rate, duration_ticks, ticks_elapsed, status, outcome, pnl FROM {legacy_tables['paper_trades']} ORDER BY id")).mappings().all()
+                for r in rows:
+                    outcome = r["outcome"] or ""
+                    status = "OPEN" if r["status"] == "OPEN" else "WON" if outcome == "WIN" else "LOST" if outcome == "LOSS" else "DRAW"
+                    session.add(PaperTrade(id=r["id"], signal_id=r["signal_id"], symbol=r["symbol"], direction=r["direction"], stake=r["stake"], assumed_payout=r["payout_rate"], entry_quote=r["entry_price"], exit_quote=r["exit_price"], ticks_target=r["duration_ticks"], ticks_elapsed=r["ticks_elapsed"], status=status, pnl=r["pnl"] or 0.0, opened_at=self._parse_dt(r["opened_at"]), closed_at=self._parse_dt(r["closed_at"]) if r["closed_at"] else None))
+                await session.commit()
+            if "app_settings" in legacy_tables and not await session.scalar(select(AppSettings).limit(1)):
+                async with self.engine.connect() as conn:
+                    result = await conn.exec_driver_sql(f"SELECT value FROM {legacy_tables['app_settings']} WHERE key='runtime_config' LIMIT 1")
+                    record = result.first()
+                    if record:
+                        try:
+                            legacy_config = json.loads(record[0])
+                            async with self.sessionmaker() as session:
+                                session.add(AppSettings(
+                                    selected_symbols=legacy_config.get("selected_symbols", ["R_10", "R_25", "R_50", "R_75", "R_100"]),
+                                    enabled_strategies=legacy_config.get("enabled_strategies", ["trend", "mean_reversion", "breakout"]),
+                                    paper_enabled=legacy_config.get("paper_enabled", False), auto_paper_enabled=legacy_config.get("auto_paper", False),
+                                    paper_balance=legacy_config.get("paper_balance", 1000.0), stake=legacy_config.get("stake", 1.0),
+                                    assumed_payout=legacy_config.get("payout_rate", 0.8), tick_duration=legacy_config.get("duration_ticks", 20),
+                                    max_open_positions=legacy_config.get("max_open_positions", 5), daily_loss_limit=legacy_config.get("daily_loss_limit", 20.0),
+                                ))
+                                await session.commit()
+                        except (TypeError, json.JSONDecodeError):
+                            pass
+            if "signals" in legacy_tables or "paper_trades" in legacy_tables:
+                async with self.engine.connect() as conn:
+                    await conn.exec_driver_sql("DROP TABLE IF EXISTS signals_legacy")
+                    await conn.exec_driver_sql("DROP TABLE IF EXISTS paper_trades_legacy")
+                    await conn.exec_driver_sql("DROP TABLE IF EXISTS app_settings_legacy")
 
     async def close(self) -> None:
         await self.engine.dispose()
@@ -165,7 +230,7 @@ class Database:
         async with self.sessionmaker() as session:
             row = await session.scalar(select(Candle1M).where(Candle1M.symbol == symbol, Candle1M.bucket_ts == bucket_ts))
             if row:
-                row.high = max(row.high, values["high"]); row.low = min(row.low, values["low"]); row.close = values["close"]; row.tick_count += values["tick_count"]
+                row.high = max(row.high, values["high"]); row.low = min(row.low, values["low"]); row.close = values["close"]; row.tick_count = values["tick_count"]
             else:
                 session.add(Candle1M(symbol=symbol, bucket_ts=bucket_ts, open=values["open"], high=values["high"], low=values["low"], close=values["close"], tick_count=values["tick_count"]))
             await session.commit()

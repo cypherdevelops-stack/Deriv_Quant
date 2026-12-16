@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: deriv-quant
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    disk:
+      name: deriv-quant-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: APP_HOST
+        value: 0.0.0.0
+      - key: DERIV_APP_ID
+        value: 1089
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_PATH
+        value: /var/data/deriv_quant.sqlite3
+      - key: APP_USERNAME
+        value: admin
+      - key: APP_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"

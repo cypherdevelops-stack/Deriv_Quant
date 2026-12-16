@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7fb">
+  <title>Deriv Quant — Synthetic Market Lab</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">DQ</div><div><strong>Deriv Quant</strong><span>MARKET LAB</span></div></div>
+      <nav>
+        <a class="active" href="#overview">▦ <span>Overview</span></a>
+        <a href="#markets">⌁ <span>Markets</span></a>
+        <a href="#signals">◈ <span>Signals</span></a>
+        <a href="#paper">▤ <span>Paper simulator</span></a>
+        <a href="#backtest">◷ <span>Backtesting</span></a>
+        <a href="#settings">⚙ <span>Settings</span></a>
+      </nav>
+      <div class="sidebar-bottom"><div class="safe-chip"><span class="safe-dot"></span><div><b>Paper-only mode</b><small>Real orders unavailable</small></div></div><small class="version">Version 0.2.0</small></div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar"><div><div class="eyebrow">SYNTHETIC INDICES / RESEARCH WORKSPACE</div><h1>Market overview</h1></div><div class="top-actions"><div id="feedPill" class="feed-pill"><i></i><span>Connecting…</span></div><button class="icon-button" id="refreshBtn" title="Refresh">↻</button></div></header>
+      <div class="notice"><span class="notice-icon">!</span><div><b>Live market data · Simulated positions only</b><p>This app reads public Deriv market data and generates research signals. The paper simulator uses an assumed payout; it does not place trades or represent actual Deriv contract prices. Never treat signals as instructions to invest.</p></div></div>
+
+      <section id="overview" class="metric-grid">
+        <article class="metric-card"><span>Feed status</span><strong id="metricFeed">—</strong><small id="feedSub">Waiting for connection</small></article>
+        <article class="metric-card"><span>Selected markets</span><strong id="metricMarkets">0</strong><small>Configured synthetic indices</small></article>
+        <article class="metric-card"><span>Signals this session</span><strong id="metricSignals">0</strong><small>Strategy events generated since startup</small></article>
+        <article class="metric-card"><span>Paper account balance</span><strong id="metricBalance">$1,000.00</strong><small>Virtual balance only</small></article>
+      </section>
+
+      <section id="markets" class="panel market-panel">
+        <div class="section-heading"><div><div class="eyebrow">LIVE FEED</div><h2>Market watch</h2></div><span id="marketUpdated" class="muted">Waiting for first tick</span></div>
+        <div class="market-layout"><div class="market-table-wrap"><table><thead><tr><th>Market</th><th>Latest quote</th><th>Tick change</th><th>Ticks buffered</th></tr></thead><tbody id="marketsBody"><tr><td colspan="4" class="empty">Connecting to Deriv. Market quotes will appear here.</td></tr></tbody></table></div>
+          <div class="chart-card"><div class="chart-title"><div><span class="muted">SELECTED MARKET</span><strong id="chartSymbol">R_10</strong></div><span id="chartPrice" class="chart-price">—</span></div><canvas id="priceChart" width="720" height="260"></canvas><div class="chart-foot"><span>Recent ticks</span><span id="chartRange">No data yet</span></div></div></div>
+      </section>
+
+      <section id="signals" class="panel"><div class="section-heading"><div><div class="eyebrow">STRATEGY OUTPUT</div><h2>Recent signals</h2></div><span class="muted">Signals are analytical observations, not trade recommendations.</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Time</th><th>Market</th><th>Strategy</th><th>Direction</th><th>Confidence</th><th>Quote</th><th>Action</th></tr></thead><tbody id="signalsBody"><tr><td colspan="7" class="empty">Waiting for strategy signals. A minimum history buffer is needed first.</td></tr></tbody></table></div>
+      </section>
+
+      <section id="paper" class="panel"><div class="section-heading"><div><div class="eyebrow">SIMULATION ONLY</div><h2>Paper simulator</h2></div><span class="tag">No broker execution</span></div>
+        <div class="paper-summary"><div><span class="muted">Closed positions</span><strong id="paperClosed">0</strong></div><div><span class="muted">Win rate</span><strong id="paperWinRate">0%</strong></div><div><span class="muted">Net simulated P/L</span><strong id="paperPnl">$0.00</strong></div><div><span class="muted">Open positions</span><strong id="paperOpen">0</strong></div></div>
+        <div class="paper-controls"><label class="toggle-line"><input type="checkbox" id="paperEnabled"><span>Enable paper simulator</span></label><label class="toggle-line"><input type="checkbox" id="autoPaper"><span>Auto-open paper positions on new signals</span></label><span class="muted">Auto mode is off by default. Enable the simulator first.</span><button id="resetPaperBtn" class="secondary-button">Reset virtual balance</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Opened</th><th>Market</th><th>Strategy</th><th>Direction</th><th>Entry</th><th>Exit</th><th>Status</th><th>P/L</th></tr></thead><tbody id="paperBody"><tr><td colspan="8" class="empty">No paper positions yet.</td></tr></tbody></table></div>
+      </section>
+
+      <section id="backtest" class="panel"><div class="section-heading"><div><div class="eyebrow">HISTORICAL REPLAY</div><h2>Quick backtest</h2></div><span class="muted">Uses recent Deriv tick history and simplified simulated payouts.</span></div>
+        <form id="backtestForm" class="backtest-form"><label>Market<select id="backtestSymbol"></select></label><label>Strategy<select id="backtestStrategy"><option value="trend">Trend continuation</option><option value="mean_reversion">Mean reversion</option><option value="breakout">Range breakout</option></select></label><label>History ticks<select id="backtestCount"><option value="1000">1,000</option><option value="3000" selected>3,000</option><option value="5000">5,000</option><option value="10000">10,000</option></select></label><button class="primary-button" id="backtestButton" type="submit">Run historical replay</button></form>
+        <div id="backtestResult" class="backtest-result empty">Choose a market and strategy to run a replay.</div>
+      </section>
+
+      <section id="settings" class="panel"><div class="section-heading"><div><div class="eyebrow">CONFIGURATION</div><h2>Strategy & risk settings</h2></div><span class="muted">Settings are saved locally in SQLite.</span></div>
+        <form id="settingsForm" class="settings-grid">
+          <fieldset><legend>Markets to monitor</legend><div id="symbolChoices" class="choice-grid"><span class="muted">Loading available synthetic indices…</span></div></fieldset>
+          <fieldset><legend>Enabled strategies</legend><label class="check-row"><input type="checkbox" name="strategy" value="trend" checked> Trend continuation <small>EMA + momentum + RSI</small></label><label class="check-row"><input type="checkbox" name="strategy" value="mean_reversion" checked> Mean reversion <small>Deviation + RSI extreme</small></label><label class="check-row"><input type="checkbox" name="strategy" value="breakout" checked> Range breakout <small>30-tick range break</small></label></fieldset>
+          <fieldset><legend>Paper risk controls</legend><div class="field-grid"><label>Stake per simulation ($)<input id="stakeInput" type="number" min="0.1" max="100" step="0.1" value="1"></label><label>Assumed payout (%)<input id="payoutInput" type="number" min="10" max="95" step="1" value="80"></label><label>Duration (ticks)<input id="durationInput" type="number" min="5" max="1000" step="1" value="20"></label><label>Max open positions<input id="maxPositionsInput" type="number" min="1" max="20" step="1" value="5"></label><label>Daily loss limit ($)<input id="dailyLossInput" type="number" min="0.1" max="10000" step="0.1" value="20"></label></div><button class="primary-button" type="submit">Save settings</button><span id="settingsMessage" class="form-message"></span></fieldset>
+        </form>
+        <div class="system-controls"><div><b>System controls</b><small>Pause stops new signals. Emergency stop halts new signals and automatic paper entries.</small></div><div><button id="pauseBtn" class="secondary-button">Pause strategies</button><button id="resumeBtn" class="secondary-button">Resume</button><button id="stopBtn" class="danger-button">Emergency stop</button></div></div>
+      </section>
+
+      <section class="panel activity-panel"><div class="section-heading"><div><div class="eyebrow">AUDIT TRAIL</div><h2>System activity</h2></div></div><div id="activityList" class="activity-list"><div class="empty">Application events will appear here.</div></div></section>
+      <footer>Deriv Quant 0.2.0 · Local research tool · Market data supplied by Deriv · No real-money execution feature</footer>
+    </main>
+  </div>
+  <div id="loginOverlay" class="login-overlay hidden"><form id="loginForm" class="login-card"><div class="brand-mark">DQ</div><h2>Sign in to Deriv Quant</h2><p>This hosted dashboard is password-protected.</p><label>Username<input id="loginUsername" autocomplete="username" value="admin" required></label><label>Password<input id="loginPassword" type="password" autocomplete="current-password" required></label><button class="primary-button" type="submit">Sign in</button><span id="loginError" class="form-message"></span></form></div>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/static/js/app.js"></script>
+</body></html>

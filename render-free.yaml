@@ -1,0 +1,27 @@
+# Preview-only Render blueprint. Free web services have ephemeral storage and
+# can spin down while idle; do not use this mode for continuous monitoring.
+services:
+  - type: web
+    name: deriv-quant-preview
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_HOST
+        value: 0.0.0.0
+      - key: DERIV_APP_ID
+        value: 1089
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_PATH
+        value: /tmp/deriv_quant.sqlite3
+      - key: APP_USERNAME
+        value: admin
+      - key: APP_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
